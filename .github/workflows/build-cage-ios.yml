@@ -1,0 +1,93 @@
+name: Build Cage iOS (unsigned IPA)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Show tool versions
+        run: |
+          node --version
+          go version
+          xcodebuild -version
+
+      - name: Install UI dependencies
+        run: npm ci --prefix ui
+
+      # Documented preparation step. It may try to sign, which cannot work
+      # in CI without your Apple account, so do not stop the job if it fails
+      # after generating the Xcode project / build outputs.
+      - name: Prepare iOS build (documented script)
+        id: prepare
+        continue-on-error: true
+        run: bash mobile/build.sh ios
+
+      - name: Inspect generated files
+        run: |
+          echo "prepare outcome: ${{ steps.prepare.outcome }}"
+          ls -la mobile || true
+          ls -la mobile/ios || true
+          find mobile/.build -maxdepth 4 -print 2>/dev/null | head -n 200 || true
+
+      - name: Build unsigned app and package IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APP="$(find mobile/.build/ios -name '*.app' -type d -print -quit 2>/dev/null || true)"
+
+          if [ -z "$APP" ]; then
+            echo "No .app from build.sh; building unsigned with xcodebuild..."
+            xcodebuild \
+              -project mobile/ios/CageMobile.xcodeproj \
+              -scheme CageMobile \
+              -configuration Release \
+              -sdk iphoneos \
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY='' \
+              build | tee "$RUNNER_TEMP/xcodebuild.log"
+            APP="$(find "$RUNNER_TEMP/DerivedData/Build/Products" -name '*.app' -type d -print -quit)"
+          fi
+
+          if [ -z "$APP" ] || [ ! -d "$APP" ]; then
+            echo "::error::No .app bundle was produced. Check the prepare/build logs above."
+            exit 1
+          fi
+
+          echo "App bundle: $APP"
+          plutil -p "$APP/Info.plist" | head -n 60 || true
+
+          rm -rf Payload CageMobile-unsigned.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          ditto -c -k --sequesterRsrc --keepParent Payload CageMobile-unsigned.ipa
+          ls -lh CageMobile-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CageMobile-unsigned-ipa
+          path: CageMobile-unsigned.ipa
+          if-no-files-found: error
